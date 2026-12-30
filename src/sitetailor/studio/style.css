@@ -99,9 +99,10 @@ a { color: inherit; }
 #steps .now b { color: var(--mark); }
 #steps small { display: block; font-size: 16px; color: var(--soft); }
 #panel button, #panel .button { margin: 12px 8px 0 0; }
+#panel > button:first-of-type { position: sticky; bottom: 8px; z-index: 2; }
 #panel h2 { margin: 0 0 4px; }
 #panel p { margin: 6px 0; }
-#panel h3 { font-size: 19px; margin: 28px 0 0; }
+#panel h3 { font-size: 19px; margin: 16px 0 0; }
 .changes { list-style: none; padding: 0; margin: 8px 0 0; }
 #panel .changes { padding: 0; }
 .changes li { padding: 10px 0 10px 14px; border-left: 3px dashed var(--ink); margin-bottom: 8px; overflow-wrap: anywhere; }
