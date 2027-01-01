@@ -62,7 +62,7 @@ def call(httpd, method, path, body=None, **headers):
 
 
 def settled(httpd, run_id):
-    for _ in range(200):
+    for _ in range(1200):  # about a minute: GitHub's Windows computers are sometimes slow
         status, run = call(httpd, "GET", f"/api/runs/{run_id}")
         if status != 200 or not run["busy"]:
             return run
