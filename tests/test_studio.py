@@ -362,3 +362,15 @@ def test_studio_follows_system_colour_scheme_without_recolouring_site(studio, si
         assert frame.locator("body").evaluate(site_style) == original
         assert frame.locator("body").evaluate("el => el.ownerDocument.defaultView.matchMedia('(prefers-color-scheme: dark)').matches")
         b.close()
+
+
+def test_earlier_sites_show_name_date_and_picture(studio):
+    run_id = call(studio, "POST", "/api/runs", {"demo": True})[1]["id"]
+    settled(studio, run_id)
+    first = call(studio, "GET", "/api/home")[1]["runs"][0]
+    assert first["name"] != run_id and first["when"]
+
+    drafts = cli.WORKSPACES / run_id / "drafts"
+    drafts.mkdir(exist_ok=True)
+    (drafts / "v1-0.png").write_bytes(base64.b64decode(PNG))
+    assert call(studio, "GET", "/api/home")[1]["runs"][0]["picture"] == f"/draft/{run_id}/v1-0.png"
