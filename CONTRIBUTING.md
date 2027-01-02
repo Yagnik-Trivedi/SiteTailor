@@ -6,7 +6,7 @@ Thank you for helping. Code, drawings, translations, docs, testing and design id
 
 1. Follow "Try it" in the [README](README.md) and finish the demo once. It needs no AI model and no graphics card.
 2. Pick an issue. `good first issue` and `Easy` are good places to begin.
-3. Comment on it and wait until you are assigned. **At most three open issues at a time, counted across all four SWoC projects.**
+3. For an `Easy` issue, comment `/assign` and it is yours if it is free. For the others, comment and wait until you are assigned. **At most three open issues at a time, counted across all four SWoC projects.**
 4. For a `Hard` issue, post a short plan or sketch first, so that nobody builds the wrong thing.
 
 An assigned issue with no news for seven days gets a reminder, then goes back to the pool.
