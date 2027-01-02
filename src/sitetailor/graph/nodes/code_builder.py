@@ -91,8 +91,15 @@ def apply_edits(site_dir: Path, scope: ScopePlan, edits: list[EditBlock], check_
 
 
 def restore(site_dir: Path, old: dict[str, str]) -> None:
+    base = Path(site_dir).resolve()
     for path, text in old.items():
-        (Path(site_dir) / path).write_text(text, encoding="utf-8", newline="\n")  # LF, as in the template
+        if not isinstance(path, str) or not path or ":" in path.replace("\\", "/").split("/")[0]:
+            raise EditError(f"{path}: path must be relative to the site folder")
+        rel = _norm(path)
+        dest = (base / rel).resolve()
+        if not rel or rel == "." or not dest.is_relative_to(base):
+            raise EditError(f"{path}: path must stay inside the site folder")
+        dest.write_text(text, encoding="utf-8", newline="\n")  # LF, as in the template
 
 
 def build_edits(generate, request: str, site_dir: Path, scope: ScopePlan, max_tries=3, **kw) -> dict[str, str]:

@@ -24,4 +24,16 @@ Buy a domain, such as `yourshop.in`, from any registrar. It is usually paid ever
 
 ## Keep a backup
 
-There is no automatic backup yet. Copy the site's folder in `workspaces/`, together with `workspaces/checkpoints.sqlite`, to a safe place. The live site alone cannot be edited in the studio again.
+Backups are not made automatically. To save one project and its undo history in a single file, run:
+
+```bash
+sitetailor backup <run_id>
+```
+
+You can restore it on this or another computer with:
+
+```bash
+sitetailor restore <file>
+```
+
+Keep your backup file in a safe place, because the live site alone cannot be edited in the studio again. Only restore backup files from people you trust.

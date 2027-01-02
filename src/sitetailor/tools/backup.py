@@ -120,29 +120,65 @@ class _AssetCollector:
         self.run_dir = run_dir.resolve()
         self.bundled: dict[Path, str] = {}
         self.archive_files: list[tuple[str, bytes]] = []
+        assets_dir = self.run_dir / "_assets"
+        self.used_names: set[str] = (
+            {p.name.lower() for p in assets_dir.rglob("*") if p.is_file()} if assets_dir.is_dir() else set()
+        )
+        self._next_idx = 0
+
+    def _next_asset_index(self) -> int:
+        idx = self._next_idx
+        while (self.run_dir / "_assets" / str(idx)).exists():
+            idx += 1
+        self._next_idx = idx + 1
+        return idx
+
+    def _unique_safe_name(self, resolved: Path, idx: int) -> str:
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved.stem).strip(".-") or f"asset-{idx}"
+        raw_ext = resolved.suffix.lower()
+        clean_ext = "." + re.sub(r"[^a-z0-9]+", "", raw_ext.lstrip(".")) if raw_ext.lstrip(".") else ""
+        candidate = f"{safe_stem}{clean_ext}"
+        n = 2
+        while candidate.lower() in self.used_names:
+            candidate = f"{safe_stem}-{n}{clean_ext}"
+            n += 1
+        self.used_names.add(candidate.lower())
+        return candidate
 
     def export_asset(self, raw_path: str | None) -> str | None:
-        if not raw_path or not isinstance(raw_path, str):
+        if raw_path is None:
             return None
-        if rel := _rel_if_inside(raw_path, self.run_dir):
-            return rel
+        if not isinstance(raw_path, str):
+            raise BackupError(f"unexpected brief media path type: {type(raw_path).__name__}")
+        if not raw_path.strip():
+            return None
         src = Path(raw_path)
         if not src.is_absolute():
             src = Path.cwd() / src
+        if src.is_symlink():
+            raise BackupError(f"refusing symbolic link in brief media: {raw_path}")
+        if rel := _rel_if_inside(raw_path, self.run_dir):
+            target = self.run_dir / rel
+            if not target.is_file() or target.is_symlink():
+                raise BackupError(f"missing brief media file: {raw_path}")
+            return rel
         try:
-            resolved = src.resolve()
-        except OSError:
-            return None
+            resolved = src.resolve(strict=True)
+        except OSError as e:
+            raise BackupError(f"missing brief media file: {raw_path}") from e
         if not resolved.is_file() or resolved.is_symlink():
-            return None
+            raise BackupError(f"missing brief media file: {raw_path}")
         if resolved in self.bundled:
             return self.bundled[resolved]
-        idx = len(self.bundled)
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved.name).strip(".-") or f"asset-{idx}"
+        data = resolved.read_bytes()
+        if len(data) > MAX_FILE_BYTES:
+            raise BackupError(f"brief media file {raw_path!r} exceeds maximum allowed file size")
+        idx = self._next_asset_index()
+        safe_name = self._unique_safe_name(resolved, idx)
         rel_dest = f"_assets/{idx}/{safe_name}"
         arcname = f"assets/{idx}/{safe_name}"
         self.bundled[resolved] = rel_dest
-        self.archive_files.append((arcname, resolved.read_bytes()))
+        self.archive_files.append((arcname, data))
         return rel_dest
 
     def export_brief(self, brief: dict) -> dict:
@@ -263,7 +299,65 @@ def _restore_brief(brief: dict, target_run_dir: Path, *, check_assets: bool = Tr
     return out
 
 
-def _restore_state_dict(mapping: dict, target_run_dir: Path, *, check_assets: bool = True) -> dict:
+def _validate_undo(
+    raw_undo: object,
+    *,
+    num_edits: int | None = None,
+    path: str = "undo",
+) -> list[dict]:
+    """Validate undo history entries so undo can never touch files outside src/ or public/ or abuse edit indexes."""
+    if not isinstance(raw_undo, list):
+        raise BackupError(f"{path} must be a list")
+    validated: list[dict] = []
+    for idx, item in enumerate(raw_undo):
+        entry_path = f"{path}[{idx}]"
+        if not isinstance(item, dict) or set(item) != {"edit", "old", "new"}:
+            raise BackupError(f"{entry_path}: undo entry must be an object with keys edit, old, and new")
+        edit = item["edit"]
+        if type(edit) is not int or edit < 0:
+            raise BackupError(f"{entry_path}.edit must be a nonnegative integer")
+        if num_edits is not None and edit >= num_edits:
+            raise BackupError(f"{entry_path}.edit ({edit}) is out of range for site_edits ({num_edits})")
+        old, new = item["old"], item["new"]
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            raise BackupError(f"{entry_path}: old and new must be objects")
+        clean_old: dict[str, str] = {}
+        for k, v in old.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise BackupError(f"{entry_path}.old keys and values must be text")
+            try:
+                clean = _safe_rel_inside_run(k)
+            except ValueError as e:
+                raise BackupError(str(e)) from e
+            parts = PurePosixPath(clean).parts
+            if len(parts) < 2 or parts[0] not in ("src", "public"):
+                raise BackupError(f"{entry_path}.old path {k!r} must be under src/ or public/")
+            clean_old[clean] = v
+        clean_new: dict[str, str] = {}
+        for k, v in new.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise BackupError(f"{entry_path}.new keys and values must be text")
+            try:
+                clean = _safe_rel_inside_run(k)
+            except ValueError as e:
+                raise BackupError(str(e)) from e
+            parts = PurePosixPath(clean).parts
+            if len(parts) < 2 or parts[0] not in ("src", "public"):
+                raise BackupError(f"{entry_path}.new path {k!r} must be under src/ or public/")
+            clean_new[clean] = v
+        if set(clean_old) != set(clean_new):
+            raise BackupError(f"{entry_path}: old and new must have identical file keys")
+        validated.append({"edit": edit, "old": clean_old, "new": clean_new})
+    return validated
+
+
+def _restore_state_dict(
+    mapping: dict,
+    target_run_dir: Path,
+    *,
+    check_assets: bool = True,
+    require_site_edits_for_undo: bool = False,
+) -> dict:
     out = dict(mapping)
     if out.get("site_dir") is not None:
         site_rel = _safe_rel_inside_run(out["site_dir"] if isinstance(out["site_dir"], str) else "")
@@ -286,6 +380,14 @@ def _restore_state_dict(mapping: dict, target_run_dir: Path, *, check_assets: bo
         out["options"] = restored_opts
     if isinstance(out.get("brief"), dict):
         out["brief"] = _restore_brief(out["brief"], target_run_dir, check_assets=check_assets)
+    if "undo" in out and out["undo"] is not None:
+        edits = out.get("site_edits")
+        num_edits: int | None = None
+        if isinstance(edits, list):
+            num_edits = len(edits)
+        elif require_site_edits_for_undo:
+            raise BackupError("undo requires a site_edits list in checkpoint state")
+        out["undo"] = _validate_undo(out["undo"], num_edits=num_edits)
     return out
 
 
@@ -339,7 +441,10 @@ def _read_checkpoints(db_path: Path, run_id: str, run_dir: Path, assets: _AssetC
                 raise BackupError(f"unexpected checkpoint payload type {type(decoded).__name__}")
             cp_out = dict(decoded)
             if isinstance(cp_out.get("channel_values"), dict):
-                cp_out["channel_values"] = _export_state_dict(cp_out["channel_values"], run_dir, assets)
+                cv = _export_state_dict(cp_out["channel_values"], run_dir, assets)
+                if isinstance(cv.get("__start__"), dict):
+                    cv["__start__"] = _export_state_dict(cv["__start__"], run_dir, assets)
+                cp_out["channel_values"] = cv
             md_decoded = _strict_json_loads(md_blob) if md_blob is not None else {}
             checkpoints.append({
                 "checkpoint_ns": cp_ns,
@@ -408,6 +513,8 @@ def _collect_run_files(run_dir: Path, assets: _AssetCollector) -> list[tuple[str
             raise ValueError(f"refusing to pack symbolic link: {rel.as_posix()}")
         if not item.is_file():
             continue
+        if parts == (".needs_build",):
+            continue
         if parts == ("brief.json",):
             brief_data = _require_plain_data(_strict_json_loads(item.read_bytes()), path="brief.json")
             if not isinstance(brief_data, dict):
@@ -434,11 +541,62 @@ def _resolve_backup_dest(run_id: str, to: str | Path) -> Path:
     return candidate
 
 
+def _validate_archive_contents(
+    entries: list[tuple[str, bytes]],
+    manifest_bytes: bytes,
+    template: Path,
+) -> None:
+    """Apply restore-side entry limits and site/snapshot safety checks before writing a backup archive."""
+    if 1 + len(entries) > MAX_ENTRIES:
+        raise BackupError(f"backup exceeds maximum entry count ({1 + len(entries)} > {MAX_ENTRIES})")
+    all_entries = [("manifest.json", manifest_bytes), *entries]
+    names = [name for name, _ in all_entries]
+    if len(names) != len(set(names)):
+        raise BackupError("duplicate archive entry paths generated during backup")
+    total_bytes = 0
+    for arcname, data in all_entries:
+        if len(data) > MAX_FILE_BYTES:
+            raise BackupError(f"{arcname} exceeds maximum allowed file size ({len(data)} > {MAX_FILE_BYTES})")
+        total_bytes += len(data)
+        if total_bytes > MAX_TOTAL_BYTES:
+            raise BackupError(f"backup archive exceeds maximum total size ({total_bytes} > {MAX_TOTAL_BYTES})")
+
+    has_site = any(name.startswith("run/site/") for name, _ in entries)
+    has_unfinished = any(name.startswith("run/unfinished/") for name, _ in entries)
+    if not has_site and not has_unfinished:
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_run = Path(tmp) / "run"
+        stage_run.mkdir()
+        for arcname, data in entries:
+            if not arcname.startswith(("run/site/", "run/unfinished/")):
+                continue
+            rel = arcname.split("/", 1)[1]
+            dest = (stage_run / rel).resolve()
+            if not dest.is_relative_to(stage_run.resolve()):
+                raise BackupError(f"unsafe destination path for {arcname}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        try:
+            if (staged_site := stage_run / "site").exists():
+                if not staged_site.is_dir():
+                    raise ValueError("refused: site must be a directory")
+                _verify_site_against_template(staged_site, template)
+            _verify_unfinished_snapshots(stage_run)
+        except ValueError as e:
+            if isinstance(e, BackupError):
+                raise
+            raise BackupError(str(e)) from e
+
+
 def backup_project(
     run_id: str,
     workspaces: Path,
     to: str | Path,
     db_path: Path | None = None,
+    *,
+    template: Path = TEMPLATE,
 ) -> Path:
     """Save one project's files, referenced brief media, and checkpoint/undo history to one zip file."""
     _validate_run_id(run_id)
@@ -466,6 +624,7 @@ def backup_project(
         },
     }
     manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
+    _validate_archive_contents(entries, manifest_bytes, template)
 
     out_path = _resolve_backup_dest(run_id, to)
     tmp_path = out_path.with_name(f".{out_path.name}.tmp")
@@ -558,6 +717,23 @@ def _verify_site_against_template(site_dir: Path, template: Path) -> None:
         raise ValueError(f"refused: unsafe code found in restored site ({findings[0]})")
 
 
+def _verify_unfinished_snapshots(run_root: Path) -> None:
+    """Scan every unfinished/<n> src snapshot with the same unsafe-code rules before accepting a project."""
+    unfinished = run_root / "unfinished"
+    if not unfinished.exists():
+        return
+    if not unfinished.is_dir():
+        raise ValueError("refused: unfinished must be a directory")
+    for snap in sorted(unfinished.iterdir()):
+        if snap.is_symlink() or not snap.is_dir():
+            raise ValueError(f"refused: unexpected entry unfinished/{snap.name} in backup")
+        with tempfile.TemporaryDirectory() as scan_tmp:
+            scan_root = Path(scan_tmp)
+            shutil.copytree(snap, scan_root / "src")
+            if findings := scanners.unsafe_code(scan_root):
+                raise ValueError(f"refused: unsafe code found in unfinished/{snap.name} ({findings[0]})")
+
+
 def _parse_and_validate_checkpoints(raw_bytes: bytes, has_site_dir: bool) -> dict:
     doc = _strict_json_loads(raw_bytes)
     _require_plain_data(doc, path="checkpoints.json")
@@ -582,8 +758,19 @@ def _parse_and_validate_checkpoints(raw_bytes: bytes, has_site_dir: bool) -> dic
         if not isinstance(row.get("checkpoint"), dict) or not isinstance(row.get("metadata"), dict):
             raise BackupError("checkpoint and metadata must be objects")
         cv = row["checkpoint"].get("channel_values")
-        if isinstance(cv, dict) and cv.get("site_dir") is not None:
-            saw_site_dir = True
+        if isinstance(cv, dict):
+            if cv.get("site_dir") is not None:
+                saw_site_dir = True
+            if "site_edits" in cv and cv["site_edits"] is not None and not isinstance(cv["site_edits"], list):
+                raise BackupError("checkpoint site_edits must be a list")
+            if "undo" in cv and cv["undo"] is not None:
+                edits = cv.get("site_edits")
+                if not isinstance(edits, list):
+                    raise BackupError("checkpoint undo requires a site_edits list")
+                _validate_undo(cv["undo"], num_edits=len(edits), path=f"checkpoint[{row['checkpoint_id']}].undo")
+            start = cv.get("__start__")
+            if isinstance(start, dict) and "undo" in start and start["undo"] is not None:
+                _validate_undo(start["undo"], path=f"checkpoint[{row['checkpoint_id']}].__start__.undo")
 
     for row in writes:
         if not isinstance(row, dict):
@@ -595,6 +782,8 @@ def _parse_and_validate_checkpoints(raw_bytes: bytes, has_site_dir: bool) -> dic
             raise BackupError("write idx must be an integer")
         if row["channel"] == "__interrupt__" and row.get("value") is not None and not isinstance(row["value"], list):
             raise BackupError("write __interrupt__ value must be a list")
+        if row["channel"] == "undo" and row.get("value") is not None:
+            _validate_undo(row["value"], path=f"writes[{row['checkpoint_id']}].undo")
 
     if saw_site_dir and not has_site_dir:
         raise ValueError("backup progress references a built site, but site/ is missing")
@@ -720,6 +909,7 @@ def restore_project(
             if not staged_site.is_dir():
                 raise ValueError("refused: site must be a directory")
             _verify_site_against_template(staged_site, template)
+        _verify_unfinished_snapshots(stage_run)
 
         assert cp_raw is not None
         cp_doc = _parse_and_validate_checkpoints(cp_raw, has_site)
@@ -733,14 +923,39 @@ def restore_project(
         staged_target_for_check = stage_run
         # Copy assets temporarily under stage_run/_assets for exact path check compatibility
         if any(stage_assets.iterdir()):
-            shutil.copytree(stage_assets, stage_run / "_assets", dirs_exist_ok=True)
+            stage_run_assets = stage_run / "_assets"
+            if stage_run_assets.exists() and not stage_run_assets.is_dir():
+                raise BackupError("conflicting bundled asset path: _assets must be a directory")
+            if stage_run_assets.is_dir():
+                for asset_file in stage_assets.rglob("*"):
+                    rel_asset = asset_file.relative_to(stage_assets)
+                    dest_asset = stage_run_assets / rel_asset
+                    if asset_file.is_file() and dest_asset.exists():
+                        raise BackupError(f"conflicting bundled asset path: _assets/{rel_asset.as_posix()}")
+                    if asset_file.is_dir() and dest_asset.exists() and not dest_asset.is_dir():
+                        raise BackupError(f"conflicting bundled asset path: _assets/{rel_asset.as_posix()}")
+            shutil.copytree(stage_assets, stage_run_assets, dirs_exist_ok=True)
 
         remapped_checkpoints = []
         for row in cp_doc["checkpoints"]:
             cp = dict(row["checkpoint"])
             if isinstance(cp.get("channel_values"), dict):
-                _restore_state_dict(cp["channel_values"], staged_target_for_check, check_assets=True)
-                cp["channel_values"] = _restore_state_dict(cp["channel_values"], target_run_dir, check_assets=False)
+                _restore_state_dict(
+                    cp["channel_values"],
+                    staged_target_for_check,
+                    check_assets=True,
+                    require_site_edits_for_undo=True,
+                )
+                cv = _restore_state_dict(
+                    cp["channel_values"],
+                    target_run_dir,
+                    check_assets=False,
+                    require_site_edits_for_undo=True,
+                )
+                if isinstance(cv.get("__start__"), dict):
+                    _restore_state_dict(cv["__start__"], staged_target_for_check, check_assets=True)
+                    cv["__start__"] = _restore_state_dict(cv["__start__"], target_run_dir, check_assets=False)
+                cp["channel_values"] = cv
             remapped_checkpoints.append((
                 row["checkpoint_ns"],
                 row["checkpoint_id"],
@@ -765,6 +980,8 @@ def restore_project(
             elif ch == "options" and isinstance(val, list):
                 _restore_state_dict({"options": val}, staged_target_for_check, check_assets=True)
                 val_obj = _restore_state_dict({"options": val}, target_run_dir, check_assets=False)["options"]
+            elif ch == "undo" and val is not None:
+                val_obj = _validate_undo(val)
             elif ch == "brief" and isinstance(val, dict):
                 _restore_brief(val, staged_target_for_check, check_assets=True)
                 val_obj = _restore_brief(val, target_run_dir, check_assets=False)
@@ -795,6 +1012,17 @@ def restore_project(
                 newline="\n",
             )
 
+        root_cps = [
+            row for row in cp_doc["checkpoints"]
+            if row["checkpoint_ns"] == "" and isinstance(row["checkpoint"].get("channel_values"), dict)
+        ]
+        latest_cv = root_cps[-1]["checkpoint"]["channel_values"] if root_cps else {}
+        needs_build_marker = stage_run / ".needs_build"
+        if has_site and latest_cv.get("build_ok") is True and not (staged_site / "dist" / "index.html").is_file():
+            needs_build_marker.write_text("1", encoding="utf-8", newline="\n")
+        else:
+            needs_build_marker.unlink(missing_ok=True)
+
         print(WARNING_TEXT, file=out)
         if not yes:
             ask = confirm or _default_confirm
@@ -802,8 +1030,17 @@ def restore_project(
                 return None
 
         workspaces.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(stage_run, target_run_dir)
+        temp_run_dir: Path | None = None
+        created_target_dir: Path | None = None
         try:
+            temp_run_dir = Path(tempfile.mkdtemp(prefix=f".restore-{target_id}-", dir=workspaces))
+            shutil.copytree(stage_run, temp_run_dir, dirs_exist_ok=True)
+            if target_run_dir.exists():
+                raise FileExistsError(f"target project folder already exists: {target_run_dir}")
+            temp_run_dir.rename(target_run_dir)
+            created_target_dir = target_run_dir
+            temp_run_dir = None
+
             with closing(sqlite3.connect(db, check_same_thread=False)) as conn:
                 saver = SqliteSaver(conn)
                 saver.setup()
@@ -823,8 +1060,11 @@ def restore_project(
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (target_id, cp_ns, cp_id, task_id, task_path, idx, ch, typ, blob),
                         )
-        except Exception:
-            shutil.rmtree(target_run_dir, ignore_errors=True)
+        except BaseException:
+            if temp_run_dir is not None:
+                shutil.rmtree(temp_run_dir, ignore_errors=True)
+            if created_target_dir is not None:
+                shutil.rmtree(created_target_dir, ignore_errors=True)
             raise
 
     return target_id

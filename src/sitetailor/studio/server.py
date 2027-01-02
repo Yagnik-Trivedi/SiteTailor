@@ -201,6 +201,36 @@ class Studio:
                                "picture": o["draft"] and f"/draft/{run_id}/{name}-{n}.png", "sheet": f"/preview/{run_id}/{out['version']}{('', '-b', '-c')[n]}"}
                               for n, o in enumerate(gate.get("options", []))]
         if values.get("site_dir") and out["step"] >= 4:
+            site_dir = Path(values["site_dir"])
+            marker = run_dir / ".needs_build"
+            if (
+                not busy
+                and values.get("build_ok")
+                and marker.is_file()
+                and marker.read_text(encoding="utf-8") == "1"
+                and not (site_dir / "dist" / "index.html").is_file()
+            ):
+                with self.lock:
+                    if not self._busy():
+                        from sitetailor.graph.nodes import assembler
+                        from sitetailor.graph.workflow import ensure_restored_dist
+
+                        self.errors.pop(run_id, None)
+
+                        def rebuild():
+                            try:
+                                res = ensure_restored_dist(run_dir, site_dir, assembler.build_site)
+                                if res and not res.get("build_ok", True):
+                                    self.errors[run_id] = res.get("build_log", "")[-600:]
+                            except Exception as e:  # noqa: BLE001 (shown on the page; the run log has the trace)
+                                self.errors[run_id] = f"{type(e).__name__}: {e}"[:600]
+
+                        thread = threading.Thread(target=rebuild, daemon=True)
+                        self.job = (run_id, thread)
+                        thread.start()
+                        busy = True
+                        out["busy"] = True
+                        out["gate"] = None
             edits, undo = values.get("site_edits", []), values.get("undo", [])
             last = undo[-1]["edit"] if undo else None
             asked = {e["request"] for e in edits if e["result"].startswith("applied")}

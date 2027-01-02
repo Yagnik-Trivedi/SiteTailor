@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import time
 import warnings
 import zipfile
 from contextlib import closing
@@ -23,10 +24,17 @@ from test_site_builder import BRIEF, SPEC
 
 from sitetailor import cli
 from sitetailor import observability as obs
+from sitetailor.assets.brand_importer import import_assets
+from sitetailor.graph.nodes import assembler
 from sitetailor.graph.nodes.assembler import TEMPLATE, build_site
+from sitetailor.graph.nodes.code_builder import EditError
+from sitetailor.graph.nodes.code_builder import restore as code_restore
 from sitetailor.graph.workflow import build_graph, reopen
+from sitetailor.schemas.audit_report import AuditReport, GateResult
 from sitetailor.schemas.brand_brief import BrandBrief
+from sitetailor.studio.server import Studio
 from sitetailor.tools import backup
+from sitetailor.tools.export import export
 
 PHOTO = Path("examples/media/model-rocket.jpg")
 
@@ -116,6 +124,14 @@ def test_backup_and_restore_preserves_change_and_undo_across_machines(tmp_path: 
         cp_doc = json.loads(zf.read("checkpoints.json"))
         assert cp_doc["source_run_id"] == "kesar-20270101-120000"
         assert "other-20270101-130000" not in json.dumps(cp_doc)
+        # Step -1 input checkpoint (__start__) must also normalize machine-specific brief paths.
+        start_paths = [
+            cp["checkpoint"]["channel_values"]["__start__"]["brief"]["media_paths"][0]
+            for cp in cp_doc["checkpoints"]
+            if isinstance(cp["checkpoint"].get("channel_values"), dict)
+            and isinstance(cp["checkpoint"]["channel_values"].get("__start__"), dict)
+        ]
+        assert start_paths and all(p == "_assets/0/model-rocket.jpg" for p in start_paths)
 
     # Simulate restoring onto a completely different computer/path (and prove loads_typed is NOT called on restore).
     ws_new = tmp_path / "machine_b" / "workspaces"
@@ -140,6 +156,17 @@ def test_backup_and_restore_preserves_change_and_undo_across_machines(tmp_path: 
         reopen(graph_new, cfg_new)
         state = graph_new.get_state(cfg_new).values
         assert Path(state["site_dir"]).resolve() == (restored_dir / "site").resolve()
+        # Step -1 __start__ checkpoint in restored DB must also point to the new machine's _assets/.
+        with closing(sqlite3.connect(ws_new / "checkpoints.sqlite", check_same_thread=False)) as raw_conn:
+            saver_new = SqliteSaver(raw_conn)
+            for row in raw_conn.execute(
+                "SELECT type, checkpoint FROM checkpoints WHERE thread_id = ?",
+                (restored_id,),
+            ):
+                loaded_cp = saver_new.serde.loads_typed((row[0], row[1]))
+                st = loaded_cp.get("channel_values", {}).get("__start__")
+                if isinstance(st, dict):
+                    assert Path(st["brief"]["media_paths"][0]).resolve() == (restored_dir / "_assets/0/model-rocket.jpg").resolve()
         graph_new.invoke(Command(resume={"action": "edit", "request": "third-change"}), cfg_new)
         index_file = restored_dir / "site/src/pages/index.astro"
         assert "<!-- edit:third-change -->" in index_file.read_text(encoding="utf-8")
@@ -432,6 +459,10 @@ def test_restored_site_builds_changes_and_undoes_with_real_astro(tmp_path: Path)
             lambda req, sd: _ask(sd, req, {"do": "change words", "text": "services.headline", "new": "Our cakes"}),
         )
         cfg = {"configurable": {"thread_id": restored_id}}
+        # Exporting a restored finished site must work without needing a new edit first.
+        exported = export(graph.get_state(cfg).values, restored_id, tmp_path / "exports")
+        assert "What we bake" in (exported / "site/index.html").read_text(encoding="utf-8")
+
         reopen(graph, cfg)
         graph.invoke(Command(resume={"action": "edit", "request": 'The heading of the services should be "Our cakes"'}), cfg)
         state = graph.get_state(cfg).values
@@ -446,3 +477,310 @@ def test_restored_site_builds_changes_and_undoes_with_real_astro(tmp_path: Path)
         rebuilt_html = (site_dir / "dist/index.html").read_text(encoding="utf-8")
         assert "Our cakes" not in rebuilt_html
         assert "What we bake" in rebuilt_html
+
+
+def test_undo_traversal_locked_files_and_bad_edits_are_refused(tmp_path: Path) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    _create_edited_finished_run(ws_old, "run-1")
+    archive = backup.backup_project("run-1", ws_old, tmp_path / "valid.sitetailor")
+
+    with zipfile.ZipFile(archive, "r") as zin:
+        cp_doc = json.loads(zin.read("checkpoints.json"))
+
+    bad_undos = [
+        ("traversal_old", [{"edit": 0, "old": {"../../../victim.txt": "pwn"}, "new": {"../../../victim.txt": "h"}}]),
+        ("locked_astro", [{"edit": 0, "old": {"astro.config.mjs": "evil"}, "new": {"astro.config.mjs": "h"}}]),
+        ("locked_scripts", [{"edit": 0, "old": {"scripts/check-astro.mjs": "evil"}, "new": {"scripts/check-astro.mjs": "h"}}]),
+        ("text_edit", [{"edit": "../../other-run", "old": {"src/pages/index.astro": "a"}, "new": {"src/pages/index.astro": "b"}}]),
+        ("bool_edit", [{"edit": True, "old": {"src/pages/index.astro": "a"}, "new": {"src/pages/index.astro": "b"}}]),
+        ("mismatched_keys", [{"edit": 0, "old": {"src/pages/index.astro": "a"}, "new": {}}]),
+        ("non_text_old", [{"edit": 0, "old": {"src/pages/index.astro": 123}, "new": {"src/pages/index.astro": "b"}}]),
+        ("out_of_range", [{"edit": 99, "old": {"src/pages/index.astro": "a"}, "new": {"src/pages/index.astro": "b"}}]),
+    ]
+    for label, undo_val in bad_undos:
+        tampered = json.loads(json.dumps(cp_doc))
+        tampered["checkpoints"][-1]["checkpoint"]["channel_values"]["undo"] = undo_val
+        bad_zip = tmp_path / f"cp_{label}.sitetailor"
+        _rewrite_zip_with_manifest(archive, bad_zip, {"checkpoints.json": json.dumps(tampered).encode("utf-8")})
+        with pytest.raises(backup.BackupError):
+            backup.restore_project(bad_zip, ws_new, yes=True, out=io.StringIO())
+
+    # Writes rows for channel='undo' must also be validated.
+    tampered_write = json.loads(json.dumps(cp_doc))
+    tampered_write["writes"].append({
+        "checkpoint_ns": "",
+        "checkpoint_id": tampered_write["checkpoints"][-1]["checkpoint_id"],
+        "task_id": "t1",
+        "task_path": "",
+        "idx": 99,
+        "channel": "undo",
+        "value": [{"edit": "../../other", "old": {"../../../x": "1"}, "new": {"../../../x": "2"}}],
+    })
+    bad_write_zip = tmp_path / "write_undo.sitetailor"
+    _rewrite_zip_with_manifest(archive, bad_write_zip, {"checkpoints.json": json.dumps(tampered_write).encode("utf-8")})
+    with pytest.raises(backup.BackupError):
+        backup.restore_project(bad_write_zip, ws_new, yes=True, out=io.StringIO())
+
+    # Second safeguard in code_builder.restore rejects escapes directly.
+    site_dir = tmp_path / "site_box"
+    site_dir.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("safe", encoding="utf-8")
+    for bad_path in ("../victim.txt", str(victim), "C:drive.txt"):
+        with pytest.raises(EditError):
+            code_restore(site_dir, {bad_path: "pwned"})
+    assert victim.read_text(encoding="utf-8") == "safe"
+
+
+def test_unfinished_snapshots_are_scanned_for_unsafe_code(tmp_path: Path) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    _create_edited_finished_run(ws_old, "run-1")
+    archive = backup.backup_project("run-1", ws_old, tmp_path / "valid.sitetailor")
+
+    # Clean unfinished snapshot survives restore; unsafe code inside unfinished/<n> is refused.
+    unsafe_snap = tmp_path / "unsafe_unfinished.sitetailor"
+    evil_astro = (TEMPLATE / "src/pages/index.astro").read_text(encoding="utf-8") + "\n<div set:html={'xss'} />\n"
+    _rewrite_zip_with_manifest(archive, unsafe_snap, {"run/unfinished/1/pages/index.astro": evil_astro.encode("utf-8")})
+    with pytest.raises(ValueError, match="unsafe code"):
+        backup.restore_project(unsafe_snap, ws_new, yes=True, out=io.StringIO())
+
+
+def test_asset_extensions_collisions_and_missing_media(tmp_path: Path) -> None:
+    jpg_bytes = PHOTO.read_bytes()
+    d1, d2 = tmp_path / "d1", tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    non_latin = d1 / "फोटो.jpg"
+    photo_a = d1 / "my photo.jpg"
+    photo_b = d2 / "my-photo.jpg"
+    non_latin.write_bytes(jpg_bytes)
+    photo_a.write_bytes(jpg_bytes + b"\x00a")
+    photo_b.write_bytes(jpg_bytes + b"\x00b")
+
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    brief = BrandBrief(
+        **BRIEF.model_dump(exclude={"media_paths"}),
+        media_paths=[str(non_latin), str(photo_a), str(photo_b)],
+    )
+    conn, graph, cfg = _make_graph(ws_old, "assets-1", brief)
+    with closing(conn):
+        graph.invoke({"brief": brief.model_dump(), "revisions": []}, cfg)
+
+    archive = backup.backup_project("assets-1", ws_old, tmp_path / "assets.sitetailor")
+    restored_id = backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert restored_id == "assets-1"
+    restored_brief = BrandBrief.model_validate_json((ws_new / restored_id / "brief.json").read_text(encoding="utf-8"))
+    # All three photos keep .jpg suffixes and unique filenames so import_assets keeps all of them.
+    restored_names = [Path(p).name for p in restored_brief.media_paths]
+    assert all(Path(p).suffix == ".jpg" and Path(p).is_file() for p in restored_brief.media_paths)
+    assert len(set(restored_names)) == 3
+    site_dir = tmp_path / "imported_site"
+    import_assets(restored_brief, site_dir)
+    assert len(list((site_dir / "src/assets/media").iterdir())) == 3
+
+    # Re-backing up a restored run with a new external photo avoids reusing existing _assets/0.
+    extra_dir = tmp_path / "extra"
+    extra_dir.mkdir()
+    extra_photo = extra_dir / "model-rocket.jpg"
+    extra_photo.write_bytes(jpg_bytes + b"\x00new")
+    restored_dir = ws_new / restored_id
+    first_asset_bytes = (restored_dir / "_assets/0").rglob("*")
+    first_file = next(p for p in first_asset_bytes if p.is_file())
+    first_bytes = first_file.read_bytes()
+    updated_brief = restored_brief.model_copy(update={"media_paths": [*restored_brief.media_paths, str(extra_photo)]})
+    (restored_dir / "brief.json").write_text(updated_brief.model_dump_json(indent=2), encoding="utf-8")
+
+    rearchive = backup.backup_project(restored_id, ws_new, tmp_path / "rebackup.sitetailor")
+    with zipfile.ZipFile(rearchive, "r") as zf:
+        new_assets = [n for n in zf.namelist() if n.startswith("assets/")]
+        assert new_assets and not any(n.startswith("assets/0/") for n in new_assets)
+    ws_third = tmp_path / "ws_third"
+    third_id = backup.restore_project(rearchive, ws_third, yes=True, out=io.StringIO())
+    assert third_id == restored_id
+    assert (ws_third / third_id / first_file.relative_to(restored_dir)).read_bytes() == first_bytes
+
+    # Archives with colliding assets/ and run/_assets/ destinations must be refused.
+    collide_zip = tmp_path / "collide.sitetailor"
+    _rewrite_zip_with_manifest(rearchive, collide_zip, {"assets/0/" + first_file.name: b"overwrite"})
+    with pytest.raises(backup.BackupError, match="conflicting bundled asset"):
+        backup.restore_project(collide_zip, tmp_path / "ws_collide", yes=True, out=io.StringIO())
+
+    # Missing brief media must fail backup with an explicit error instead of omitting silently.
+    missing_photo = tmp_path / "deleted.jpg"
+    bad_brief = BrandBrief(**BRIEF.model_dump(exclude={"media_paths"}), media_paths=[str(missing_photo)])
+    (ws_old / "missing-run").mkdir(parents=True)
+    conn_m, graph_m, cfg_m = _make_graph(ws_old, "missing-run", bad_brief)
+    with closing(conn_m):
+        graph_m.invoke({"brief": bad_brief.model_dump(), "revisions": []}, cfg_m)
+    with pytest.raises(backup.BackupError, match="missing brief media"):
+        backup.backup_project("missing-run", ws_old, tmp_path / "should_fail.sitetailor")
+    assert not (tmp_path / "should_fail.sitetailor").exists()
+
+
+def test_backup_validates_limits_and_site_rules_before_publishing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws_old = tmp_path / "ws_old"
+    conn, graph, cfg = _make_graph(ws_old, "limit-run", BRIEF)
+    with closing(conn):
+        graph.invoke({"brief": BRIEF.model_dump(), "revisions": []}, cfg)
+        graph.invoke(Command(resume={"action": "approve"}), cfg)
+        graph.invoke(Command(resume={"action": "done"}), cfg)
+    run_dir = ws_old / "limit-run"
+    (run_dir / "site/public").mkdir(parents=True, exist_ok=True)
+    payload_file = run_dir / "site/public/data.bin"
+    payload_file.write_bytes(b"a")
+    base_zip = backup.backup_project("limit-run", ws_old, tmp_path / "base.sitetailor")
+    with zipfile.ZipFile(base_zip, "r") as zf:
+        max_existing = max(i.file_size for i in zf.infolist())
+    limit = max(max_existing + 512, 4096)
+
+    monkeypatch.setattr(backup, "MAX_FILE_BYTES", limit)
+    payload_file.write_bytes(b"a" * limit)
+    ok_zip = backup.backup_project("limit-run", ws_old, tmp_path / "ok.sitetailor")
+    assert backup.restore_project(ok_zip, tmp_path / "ws_ok", yes=True, out=io.StringIO()) == "limit-run"
+
+    payload_file.write_bytes(b"a" * (limit + 1))
+    with pytest.raises(backup.BackupError, match="maximum allowed file size"):
+        backup.backup_project("limit-run", ws_old, tmp_path / "too_big.sitetailor")
+    assert not (tmp_path / "too_big.sitetailor").exists()
+
+    monkeypatch.undo()
+    payload_file.write_bytes(b"small")
+    (run_dir / "site/astro.config.mjs").write_text("export default {};", encoding="utf-8")
+    with pytest.raises(backup.BackupError, match="refused: site/astro.config.mjs"):
+        backup.backup_project("limit-run", ws_old, tmp_path / "bad_tpl.sitetailor")
+    assert not (tmp_path / "bad_tpl.sitetailor").exists()
+
+
+def test_restore_cleanup_handles_copy_interrupt_and_preexisting_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    _create_edited_finished_run(ws_old, "run-clean")
+    archive = backup.backup_project("run-clean", ws_old, tmp_path / "clean.sitetailor")
+
+    # Failure inside copytree leaves no partial target or temp directories.
+    real_copytree = shutil.copytree
+
+    def failing_copytree(src, dst, *args, **kwargs):
+        if Path(dst).name.startswith(".restore-"):
+            Path(dst, "partial.txt").write_text("partial", encoding="utf-8")
+            raise OSError("disk full")
+        return real_copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(backup.shutil, "copytree", failing_copytree)
+    with pytest.raises(OSError, match="disk full"):
+        backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert list(ws_new.iterdir()) == []
+    monkeypatch.undo()
+
+    # KeyboardInterrupt during DB setup cleans up the newly created target folder.
+    monkeypatch.setattr(backup.SqliteSaver, "setup", lambda self: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")))
+    with pytest.raises(KeyboardInterrupt):
+        backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert not (ws_new / "run-clean").exists()
+    assert not any(p.name.startswith(".restore-") for p in ws_new.iterdir())
+    monkeypatch.undo()
+
+    # Concurrent pre-existing target directory must never be deleted on failure.
+    preexisting = ws_new / "run-clean"
+    real_mkdtemp = backup.tempfile.mkdtemp
+
+    def race_mkdtemp(*args, **kwargs):
+        if kwargs.get("dir") == ws_new:
+            preexisting.mkdir(parents=True, exist_ok=True)
+            (preexisting / "owner.txt").write_text("keep me", encoding="utf-8")
+        return real_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(backup.tempfile, "mkdtemp", race_mkdtemp)
+    with pytest.raises(FileExistsError):
+        backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert (preexisting / "owner.txt").read_text(encoding="utf-8") == "keep me"
+    assert not any(p.name.startswith(".restore-") for p in ws_new.iterdir())
+
+
+def test_restored_finished_site_rebuilds_for_export_reopen_and_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    _create_edited_finished_run(ws_old, "kesar-20270101-120000")
+    archive = backup.backup_project("kesar-20270101-120000", ws_old, tmp_path / "done.sitetailor")
+
+    restored_id = backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert restored_id is not None
+    site_dir = ws_new / restored_id / "site"
+    assert not (site_dir / "dist").exists()
+
+    builds: list[Path] = []
+
+    def tracking_build(sd: Path) -> tuple[bool, str]:
+        builds.append(Path(sd))
+        return _fake_build(sd)
+
+    monkeypatch.setattr(assembler, "build_site", tracking_build)
+    conn = sqlite3.connect(ws_new / "checkpoints.sqlite", check_same_thread=False)
+    with closing(conn):
+        graph = build_graph(
+            lambda *a: SPEC,
+            ws_new / restored_id,
+            SqliteSaver(conn),
+            tracking_build,
+            _fake_customise,
+            lambda sd, od, **_: (
+                AuditReport(
+                    build=GateResult(name="build", passed=(Path(sd) / "dist/index.html").is_file()),
+                    security=GateResult(name="security", passed=True),
+                    seo_a11y=GateResult(name="seo_a11y", passed=True),
+                    visual_diff=GateResult(name="visual_diff", passed=True),
+                ),
+                [],
+            ),
+        )
+        cfg = {"configurable": {"thread_id": restored_id}}
+        exported = export(graph.get_state(cfg).values, restored_id, tmp_path / "exports")
+        assert len(builds) == 1 and (exported / "site/index.html").is_file()
+
+        # Simulate restoring a fresh copy and immediately reopening + editing/checking without exporting first.
+        restored_id_2 = backup.restore_project(archive, ws_new, name="reopen-check", yes=True, out=io.StringIO())
+        assert restored_id_2 == "reopen-check"
+        graph2 = build_graph(
+            lambda *a: SPEC,
+            ws_new / restored_id_2,
+            SqliteSaver(conn),
+            tracking_build,
+            _fake_customise,
+            lambda sd, od, **_: (
+                AuditReport(
+                    build=GateResult(name="build", passed=(Path(sd) / "dist/index.html").is_file()),
+                    security=GateResult(name="security", passed=True),
+                    seo_a11y=GateResult(name="seo_a11y", passed=True),
+                    visual_diff=GateResult(name="visual_diff", passed=True),
+                ),
+                [],
+            ),
+        )
+        cfg2 = {"configurable": {"thread_id": restored_id_2}}
+        reopen(graph2, cfg2)
+        assert len(builds) == 2 and (ws_new / restored_id_2 / "site/dist/index.html").is_file()
+        gate_after_check = graph2.invoke(Command(resume={"action": "check"}), cfg2)["__interrupt__"][0].value
+        assert gate_after_check["build_ok"] and gate_after_check["audit_passed"]
+
+    # Opening a restored finished site in Studio rebuilds dist in the background so preview and export work.
+    studio_id = backup.restore_project(archive, ws_new, name="studio-preview", yes=True, out=io.StringIO())
+    assert studio_id == "studio-preview"
+    monkeypatch.setattr(cli, "WORKSPACES", ws_new)
+    monkeypatch.setattr(cli, "EXPORTS", tmp_path / "studio_exports")
+    monkeypatch.setattr("webbrowser.open", lambda *a: True)
+    studio_obj = Studio("config/models.yaml")
+    try:
+        view = studio_obj.show(studio_id)
+        for _ in range(100):
+            if not view["busy"]:
+                break
+            time.sleep(0.02)
+            view = studio_obj.show(studio_id)
+        assert not view["busy"] and view["site"] and view["site"].startswith("http://127.0.0.1:")
+        saved = studio_obj.save(studio_id)
+        assert (Path(saved["folder"]) / "site/index.html").is_file()
+    finally:
+        for _, srv, _ in studio_obj.sites.values():
+            srv.__exit__(None, None, None)

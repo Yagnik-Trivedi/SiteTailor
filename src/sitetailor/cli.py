@@ -163,6 +163,11 @@ def _drive(run_id: str, inp, config: str) -> None:
             break
         gate = pending[0].value
         if gate.get("gate") == "site":  # runs paused before the site gate existed have no "gate" key
+            if gate.get("build_ok") and gate.get("site_dir"):
+                from sitetailor.graph.nodes import assembler
+                from sitetailor.graph.workflow import ensure_restored_dist
+
+                gate = gate | ensure_restored_dist(run_dir, Path(gate["site_dir"]), assembler.build_site)
             decision = _site_decision(gate, CHANGES if is_demo(run_dir) else [])
         else:
             decision = _design_decision(gate, can_edit=not is_demo(run_dir))
