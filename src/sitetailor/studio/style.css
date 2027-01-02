@@ -155,12 +155,59 @@ a { color: inherit; }
   .side-top { border-bottom: 1px solid var(--line); }
   .side-top h1 { font-size: 24px; margin-bottom: 4px; }
   .side-panel { border-top: 1px solid var(--line); padding: 20px 16px 28px; }
-  #steps { margin: 8px 0 4px; padding: 10px 0 6px 46px; }
-  #steps li { padding: 0 0 8px; }
-  #steps li:last-child { padding-bottom: 4px; }
-  #steps li::before { left: -42px; }
-  #steps li:not(.now) small {
-    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  #steps {
+    position: relative;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin: 10px 0 34px;
+    padding: 5px 10px;
+    background:
+      repeating-linear-gradient(90deg, var(--ink) 0 2px, transparent 2px 45px) 0 0 / 100% 9px no-repeat,
+      repeating-linear-gradient(90deg, var(--ink) 0 1px, transparent 1px 9px) 0 0 / 100% 4px no-repeat,
+      linear-gradient(var(--tape) 0 0) 0 0 / 100% 100% no-repeat;
+  }
+  #steps li { position: static; padding: 0; line-height: 1; }
+  #steps li::before {
+    position: static;
+    display: block;
+    width: 20px;
+    height: 20px;
+    border-width: 2.5px;
+    box-shadow: none;
+  }
+  #steps .now::before { box-shadow: 0 0 0 2px var(--card); }
+  #steps li > * {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #steps li.now > b {
+    left: 0;
+    top: calc(100% + 7px);
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    font-size: 16px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  #steps li.now > small {
+    right: 0;
+    top: calc(100% + 8px);
+    width: auto;
+    max-width: 56%;
+    height: auto;
+    overflow: hidden;
+    clip-path: none;
+    font-size: 14px;
+    line-height: 1.2;
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .view { padding: 14px 16px 18px; }
   #designs { gap: 10px; margin-bottom: 14px; } #designs span { padding: 8px 8px 5px; font-size: 16px; }
