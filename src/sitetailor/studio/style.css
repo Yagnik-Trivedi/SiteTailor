@@ -41,11 +41,11 @@ label .hint, h2 .hint, legend .hint { display: block; }
 .patch { fill: #d5dce8; }
 
 .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 0; }
-#setup, #brief, #recent { max-width: 780px; margin: 0 auto; padding: 0 24px; }
+#setup, #brief, #recent, #github { max-width: 780px; margin: 0 auto; padding: 0 24px; }
 #setup > div { border: 2px dashed var(--mark); background: var(--card); padding: 14px 18px; margin-top: 28px; }
 #setup p { margin: 0; } #setup ul { margin: 6px 0 0; padding-left: 20px; }
 #brief { scroll-margin-top: 16px; }
-#brief > h2, #recent h2 { margin: 48px 0 0; font-size: 30px; }
+#brief > h2, #recent h2, #github h2 { margin: 48px 0 0; font-size: 30px; }
 #brief > h2 .hint { margin-top: 4px; }
 label, fieldset { display: block; margin: 22px 0 0; font-weight: 600; }
 fieldset { border: 0; padding: 0; min-width: 0; }
@@ -79,6 +79,7 @@ button:hover, .button:hover { background: #31415f; }
 button:disabled { opacity: .5; cursor: default; }
 #start { margin-top: 36px; font-size: 20px; padding: 14px 32px 12px; }
 code { font: 14px Consolas, monospace; overflow-wrap: anywhere; }
+code.code { font-size: 28px; letter-spacing: .08em; user-select: all; }
 #recent ul { list-style: none; padding: 0; margin: 12px 0 0; }
 #recent li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 12px 0; border-top: 2px dashed var(--line); }
 #recent li img { width: 64px; height: 64px; object-fit: cover; object-position: top; }
