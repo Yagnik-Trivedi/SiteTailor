@@ -52,15 +52,16 @@ def ensure_restored_dist(run_dir: Path, site_dir: Path, build_fn) -> dict:
     if not marker.is_file():
         return {}
     status = marker.read_text(encoding="utf-8")
-    if status == "failed":
-        return {"build_ok": False}
+    if status.startswith("failed"):
+        failed_log = status.split("\n", 1)[1] if "\n" in status else ""
+        return {"build_ok": False, "build_log": failed_log}
     if status != "1":
         return {}
     ok, log = build_fn(Path(site_dir))
     if ok:
         marker.unlink(missing_ok=True)
     else:
-        marker.write_text("failed", encoding="utf-8", newline="\n")
+        marker.write_text(f"failed\n{log[-2000:]}", encoding="utf-8", newline="\n")
     return {"build_ok": ok, "build_log": log[-2000:]}
 
 

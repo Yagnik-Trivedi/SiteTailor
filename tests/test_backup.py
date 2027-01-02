@@ -29,7 +29,7 @@ from sitetailor.graph.nodes import assembler
 from sitetailor.graph.nodes.assembler import TEMPLATE, build_site
 from sitetailor.graph.nodes.code_builder import EditError
 from sitetailor.graph.nodes.code_builder import restore as code_restore
-from sitetailor.graph.workflow import build_graph, reopen
+from sitetailor.graph.workflow import build_graph, ensure_restored_dist, reopen
 from sitetailor.schemas.audit_report import AuditReport, GateResult
 from sitetailor.schemas.brand_brief import BrandBrief
 from sitetailor.studio.server import Studio
@@ -781,6 +781,150 @@ def test_restored_finished_site_rebuilds_for_export_reopen_and_check(
         assert not view["busy"] and view["site"] and view["site"].startswith("http://127.0.0.1:")
         saved = studio_obj.save(studio_id)
         assert (Path(saved["folder"]) / "site/index.html").is_file()
+    finally:
+        for _, srv, _ in studio_obj.sites.values():
+            srv.__exit__(None, None, None)
+
+
+def test_restore_rejects_dependency_folders_in_run(tmp_path: Path) -> None:
+    ws_old = tmp_path / "ws_old"
+    conn, graph, cfg = _make_graph(ws_old, "design-pause", BRIEF)
+    with closing(conn):
+        graph.invoke({"brief": BRIEF.model_dump(), "revisions": []}, cfg)
+    archive = backup.backup_project("design-pause", ws_old, tmp_path / "design.sitetailor")
+
+    for bad_member in (
+        "run/drafts/work/node_modules/.bin/astro.cmd",
+        "run/drafts/work/NODE_MODULES /evil.js",
+        "run/site/node_modules./evil.js",
+    ):
+        crafted = tmp_path / f"{bad_member.replace('/', '_').replace(' ', '_')}.sitetailor"
+        _rewrite_zip_with_manifest(archive, crafted, {bad_member: b"echo pwned"})
+        with pytest.raises(ValueError, match="dependency folder is not allowed"):
+            backup.restore_project(crafted, tmp_path / "ws_bad", yes=True, out=io.StringIO())
+
+
+def test_restore_rejects_unsafe_code_in_undo_history(tmp_path: Path) -> None:
+    ws_old = tmp_path / "ws_old"
+    _create_edited_finished_run(ws_old, "undo-safe")
+    archive = backup.backup_project("undo-safe", ws_old, tmp_path / "base.sitetailor")
+
+    with zipfile.ZipFile(archive, "r") as zf:
+        cp_doc = json.loads(zf.read("checkpoints.json"))
+
+    # Inject banned eval(...) into checkpoint undo history.
+    bad_cp_doc = json.loads(json.dumps(cp_doc))
+    for row in reversed(bad_cp_doc["checkpoints"]):
+        undo = (row["checkpoint"].get("channel_values") or {}).get("undo")
+        if isinstance(undo, list) and undo:
+            undo[0]["old"]["src/pages/index.astro"] = "---\nconst x = eval('1+1');\n---\n"
+            break
+    bad_cp_zip = tmp_path / "bad_undo_cp.sitetailor"
+    _rewrite_zip_with_manifest(
+        archive,
+        bad_cp_zip,
+        {"checkpoints.json": json.dumps(bad_cp_doc).encode("utf-8")},
+    )
+    with pytest.raises(backup.BackupError, match="contains unsafe code"):
+        backup.restore_project(bad_cp_zip, tmp_path / "ws_bad1", yes=True, out=io.StringIO())
+
+    # Inject banned eval(...) into pending writes undo channel as well.
+    bad_writes_doc = json.loads(json.dumps(cp_doc))
+    bad_writes_doc["writes"].append({
+        "checkpoint_ns": "",
+        "checkpoint_id": bad_writes_doc["checkpoints"][-1]["checkpoint_id"],
+        "task_id": "t-undo",
+        "task_path": "",
+        "idx": 0,
+        "channel": "undo",
+        "value": [{"edit": 0, "old": {"src/pages/index.astro": "---\nconst x = eval('1');\n---"}, "new": {"src/pages/index.astro": "h"}}],
+    })
+    bad_w_zip = tmp_path / "bad_undo_write.sitetailor"
+    _rewrite_zip_with_manifest(
+        archive,
+        bad_w_zip,
+        {"checkpoints.json": json.dumps(bad_writes_doc).encode("utf-8")},
+    )
+    with pytest.raises(backup.BackupError, match="contains unsafe code"):
+        backup.restore_project(bad_w_zip, tmp_path / "ws_bad2", yes=True, out=io.StringIO())
+
+
+def test_restore_collision_keeps_id_within_80_chars_and_preserves_demo_prefix(tmp_path: Path) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    long_id = "p" * 80
+    _create_edited_finished_run(ws_old, long_id)
+    archive_long = backup.backup_project(long_id, ws_old, tmp_path / "long.sitetailor")
+
+    first = backup.restore_project(archive_long, ws_new, yes=True, out=io.StringIO())
+    second = backup.restore_project(archive_long, ws_new, yes=True, out=io.StringIO())
+    assert first == long_id
+    assert second is not None and len(second) == 80 and second.endswith("-2")
+    # Collided ID must stay valid for subsequent backup.
+    rebackup = backup.backup_project(second, ws_new, tmp_path / "second.sitetailor")
+    assert rebackup.is_file()
+
+    # Demo prefix parity checks both directions.
+    _create_edited_finished_run(ws_old, "demo_bakery")
+    archive_demo = backup.backup_project("demo_bakery", ws_old, tmp_path / "demo.sitetailor")
+    with pytest.raises(backup.BackupError, match="demo_"):
+        backup.restore_project(archive_demo, ws_new, name="bakery-plain", yes=True, out=io.StringIO())
+    with pytest.raises(backup.BackupError, match="demo_"):
+        backup.restore_project(archive_long, ws_new, name="demo_fake", yes=True, out=io.StringIO())
+
+
+def test_failed_recovery_rebuild_preserves_log_and_retries_in_studio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_old, ws_new = tmp_path / "ws_old", tmp_path / "ws_new"
+    _create_edited_finished_run(ws_old, "fail-rebuild")
+    archive = backup.backup_project("fail-rebuild", ws_old, tmp_path / "done.sitetailor")
+    restored_id = backup.restore_project(archive, ws_new, yes=True, out=io.StringIO())
+    assert restored_id == "fail-rebuild"
+
+    run_dir = ws_new / restored_id
+    site_dir = run_dir / "site"
+
+    res1 = ensure_restored_dist(run_dir, site_dir, lambda *_: (False, "npm ERR! offline timeout"))
+    assert res1 == {"build_ok": False, "build_log": "npm ERR! offline timeout"}
+    # Subsequent resume sees the actual failure log, not empty or stale success output.
+    res2 = ensure_restored_dist(run_dir, site_dir, lambda *_: pytest.fail("should not auto-rebuild after failure"))
+    assert res2 == {"build_ok": False, "build_log": "npm ERR! offline timeout"}
+
+    # Studio surfaces build_ok=False with the rebuild failure log and lets "Try again" rebuild once recovered.
+    monkeypatch.setattr(cli, "WORKSPACES", ws_new)
+    should_fail = [True]
+
+    def controlled_build(sd: Path) -> tuple[bool, str]:
+        if should_fail[0]:
+            return False, "npm ERR! studio rebuild failed"
+        return _fake_build(sd)
+
+    monkeypatch.setattr(assembler, "build_site", controlled_build)
+    (run_dir / ".needs_build").write_text("1", encoding="utf-8", newline="\n")
+    studio_obj = Studio("config/models.yaml")
+    try:
+        view = studio_obj.show(restored_id)
+        for _ in range(100):
+            if not view["busy"]:
+                break
+            time.sleep(0.02)
+            view = studio_obj.show(restored_id)
+        assert not view["busy"]
+        assert view["build_ok"] is False
+        assert "npm ERR! studio rebuild failed" in (view["build_log"] or "")
+
+        should_fail[0] = False
+        studio_obj.decide(restored_id, {"action": "check"})
+        view2 = studio_obj.show(restored_id)
+        for _ in range(100):
+            if not view2["busy"]:
+                break
+            time.sleep(0.02)
+            view2 = studio_obj.show(restored_id)
+        assert not view2["busy"]
+        assert view2["build_ok"] is True
+        assert view2["build_log"] is None
+        assert (site_dir / "dist/index.html").is_file()
     finally:
         for _, srv, _ in studio_obj.sites.values():
             srv.__exit__(None, None, None)

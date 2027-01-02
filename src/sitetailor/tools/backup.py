@@ -347,6 +347,8 @@ def _validate_undo(
             clean_new[clean] = v
         if set(clean_old) != set(clean_new):
             raise BackupError(f"{entry_path}: old and new must have identical file keys")
+        if findings := scanners.scan_source_texts(sorted(clean_old.items())):
+            raise BackupError(f"{entry_path}.old contains unsafe code ({findings[0]})")
         validated.append({"edit": edit, "old": clean_old, "new": clean_new})
     return validated
 
@@ -651,8 +653,11 @@ def _validate_zip_member(info: zipfile.ZipInfo) -> str:
         raise ValueError(f"unsupported file type in backup: {name!r}")
     if info.is_dir():
         clean = name.rstrip("/")
-        if clean and any(p in ("", ".", "..") or ":" in p for p in PurePosixPath(clean).parts):
+        dir_parts = PurePosixPath(clean).parts if clean else ()
+        if any(p in ("", ".", "..") or ":" in p for p in dir_parts):
             raise ValueError(f"unsafe directory in backup archive: {name!r}")
+        if dir_parts and dir_parts[0] == "run" and any(p.rstrip(" .").casefold() == "node_modules" for p in dir_parts):
+            raise ValueError(f"dependency folder is not allowed in backup: {name!r}")
         return ""
     if ":" in name.split("/")[0]:
         raise ValueError(f"unsafe path in backup archive: {name!r}")
@@ -661,6 +666,8 @@ def _validate_zip_member(info: zipfile.ZipInfo) -> str:
         raise ValueError(f"unsafe path in backup archive: {name!r}")
     if parts[0] not in ("manifest.json", "checkpoints.json", "run", "assets"):
         raise ValueError(f"unexpected file location in backup: {name!r}")
+    if parts[0] == "run" and any(p.rstrip(" .").casefold() == "node_modules" for p in parts):
+        raise ValueError(f"dependency folder is not allowed in backup: {name!r}")
     if parts[0] in ("manifest.json", "checkpoints.json") and len(parts) != 1:
         raise ValueError(f"unexpected nested file in backup: {name!r}")
     if parts[0] in ("run", "assets") and len(parts) < 2:
@@ -800,7 +807,8 @@ def _allocate_run_id(base_id: str, workspaces: Path, db_path: Path) -> str:
     candidate, n = base_id, 1
     while (workspaces / candidate).exists() or candidate in used_ids:
         n += 1
-        candidate = f"{base_id}-{n}"
+        suffix = f"-{n}"
+        candidate = f"{base_id[: 80 - len(suffix)]}{suffix}"
     return candidate
 
 
@@ -915,6 +923,8 @@ def restore_project(
         cp_doc = _parse_and_validate_checkpoints(cp_raw, has_site)
 
         requested_id = _validate_run_id(name) if name is not None else manifest_run_id
+        if requested_id.startswith("demo_") != manifest_run_id.startswith("demo_"):
+            raise BackupError("a demo project's name must start with 'demo_', and other names must not")
         target_id = _allocate_run_id(requested_id, workspaces, db)
         target_run_dir = (workspaces / target_id).resolve()
 

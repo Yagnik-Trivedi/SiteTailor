@@ -2,7 +2,7 @@
 import json
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 from playwright.sync_api import sync_playwright
@@ -77,14 +77,34 @@ def _rules() -> list[dict]:
     return yaml.safe_load(SEMGREP_RULES.read_text(encoding="utf-8"))["rules"]
 
 
+def _compiled_rules() -> list[tuple[str, str, re.Pattern[str]]]:
+    return [(r["id"], r["severity"], re.compile(r["pattern-regex"])) for r in _rules()]
+
+
+def scan_source_texts(entries: list[tuple[str, str]]) -> list[str]:
+    """Apply local Semgrep regex rules to (posix_rel_path, text) entries matching SOURCE_GLOBS."""
+    source_entries = [
+        (rel_path, text)
+        for rel_path, text in entries
+        if len(parts := PurePosixPath(rel_path).parts) >= 2
+        and parts[0] == "src"
+        and PurePosixPath(rel_path).suffix in (".astro", ".js", ".ts", ".mjs")
+    ]
+    if not source_entries:
+        return []
+    rules = _compiled_rules()
+    found: list[str] = []
+    for rel_path, text in source_entries:
+        for n, line in enumerate(text.splitlines(), 1):
+            found += [f"{sev} {rid}: {rel_path}:{n}" for rid, sev, rx in rules if rx.search(line)]
+    return found
+
+
 def unsafe_code(site_dir: Path) -> list[str]:
     """The Semgrep rules applied with Python regexes: always runs, so this guarantee never depends on Semgrep."""
-    site_dir, found = Path(site_dir), []
-    rules = [(r["id"], r["severity"], re.compile(r["pattern-regex"])) for r in _rules()]
-    for f in sorted({p for g in SOURCE_GLOBS for p in site_dir.glob(g)}):
-        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-            found += [f"{sev} {rid}: {f.relative_to(site_dir).as_posix()}:{n}" for rid, sev, rx in rules if rx.search(line)]
-    return found
+    site_dir = Path(site_dir)
+    files = sorted({p for g in SOURCE_GLOBS for p in site_dir.glob(g)})
+    return scan_source_texts([(f.relative_to(site_dir).as_posix(), f.read_text(encoding="utf-8")) for f in files])
 
 
 def semgrep(site_dir: Path) -> list[str] | None:

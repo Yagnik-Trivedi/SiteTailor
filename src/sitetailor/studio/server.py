@@ -203,13 +203,9 @@ class Studio:
         if values.get("site_dir") and out["step"] >= 4:
             site_dir = Path(values["site_dir"])
             marker = run_dir / ".needs_build"
-            if (
-                not busy
-                and values.get("build_ok")
-                and marker.is_file()
-                and marker.read_text(encoding="utf-8") == "1"
-                and not (site_dir / "dist" / "index.html").is_file()
-            ):
+            dist_missing = not (site_dir / "dist" / "index.html").is_file()
+            marker_text = marker.read_text(encoding="utf-8") if not busy and dist_missing and marker.is_file() else ""
+            if values.get("build_ok") and marker_text == "1":
                 with self.lock:
                     if not self._busy():
                         from sitetailor.graph.nodes import assembler
@@ -219,11 +215,11 @@ class Studio:
 
                         def rebuild():
                             try:
-                                res = ensure_restored_dist(run_dir, site_dir, assembler.build_site)
-                                if res and not res.get("build_ok", True):
-                                    self.errors[run_id] = res.get("build_log", "")[-600:]
+                                ensure_restored_dist(run_dir, site_dir, assembler.build_site)
                             except Exception as e:  # noqa: BLE001 (shown on the page; the run log has the trace)
-                                self.errors[run_id] = f"{type(e).__name__}: {e}"[:600]
+                                msg = f"{type(e).__name__}: {e}"[:600]
+                                self.errors[run_id] = msg
+                                marker.write_text(f"failed\n{msg}", encoding="utf-8", newline="\n")
 
                         thread = threading.Thread(target=rebuild, daemon=True)
                         self.job = (run_id, thread)
@@ -231,6 +227,13 @@ class Studio:
                         busy = True
                         out["busy"] = True
                         out["gate"] = None
+            marker_failed = not busy and marker_text.startswith("failed")
+            build_ok = False if marker_failed else values.get("build_ok")
+            if marker_failed:
+                failed_log = marker_text.split("\n", 1)[1] if "\n" in marker_text else ""
+                build_log = (failed_log or self.errors.get(run_id) or "")[-600:]
+            else:
+                build_log = None if build_ok else values.get("build_log", "")[-600:]
             edits, undo = values.get("site_edits", []), values.get("undo", [])
             last = undo[-1]["edit"] if undo else None
             asked = {e["request"] for e in edits if e["result"].startswith("applied")}
@@ -238,7 +241,7 @@ class Studio:
                     "before": None if last is None or busy else self._serve(f"{run_id}/before", run_dir / "before" / str(last)),
                     "working_on": values.get("site_request"), "unchecked": values.get("unchecked", False),
                     "suggestions": [c for c in CHANGES if c not in asked] if is_demo(run_dir) else None,
-                    "build_ok": values.get("build_ok"), "build_log": None if values.get("build_ok") else values.get("build_log", "")[-600:],
+                    "build_ok": build_ok, "build_log": build_log,
                     "folder": str(Path(values["site_dir"]).resolve() / "dist"),
                     "audit_passed": values.get("audit_passed"), "audit_issues": values.get("audit_issues", []),
                     "rounds": [{k: r.get(k) for k in ("issue", "result")} for r in values.get("refine_rounds", [])]}
@@ -271,6 +274,11 @@ class Studio:
                 return {"id": run_id}
             if action == "reopen" and state.values.get("status") == "done":
                 reopen(graph, cfg)
+                return {"id": run_id}
+            marker = cli.WORKSPACES / run_id / ".needs_build"
+            if action == "check" and kind is None and state.values.get("status") == "done" and marker.is_file():
+                self.errors.pop(run_id, None)
+                marker.write_text("1", encoding="utf-8", newline="\n")
                 return {"id": run_id}
             if kind == "design" and d.get("version") != len(state.values.get("revisions", [])) + 1:
                 raise Refused(409, "There is a newer design than the one you were looking at. Please look at it first.")
