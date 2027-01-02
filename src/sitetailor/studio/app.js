@@ -230,7 +230,7 @@ function panel(r) {
         el("button", { type: "button", onclick: () => decide(r.id, { action: "edit", request: wish.value }) }, "Change it")];
     if (!r.build_ok) return [el("h2", {}, "The site could not be built"),
       el("p", {}, "Often the internet connection dropped while packages were downloading. Check it, then try again. Nothing you wrote is lost."),
-      ...(open ? [act("Try again", { action: "check" })] : []), el("h3", {}, "What the build said"), el("code", {}, r.build_log)];
+      ...(open || r.status === "done" ? [act("Try again", { action: "check" })] : []), el("h3", {}, "What the build said"), el("code", {}, r.build_log)];
     return [el("h2", {}, r.status === "done" ? "Finished" : "Your site is built"),
       ...(r.unchecked ? [el("p", {}, "The checks ran before your latest changes."), ...(open ? [act("Check again", { action: "check" }, true)] : [])] : []),
       r.unchecked ? "" : r.audit_passed ? el("p", {}, "All checks passed.") : el("div", {}, el("p", {}, "Open points from the checks:"), el("ul", {}, ...r.audit_issues.map((i) => el("li", {}, i.slice(0, 200))))),
@@ -304,7 +304,7 @@ function draw(r) {
     if (now) e.setAttribute("aria-current", "step");
     return e;
   }));
-  const key = JSON.stringify([r.busy, r.edits, r.unchecked, r.gate, r.version, r.status, r.step, r.error, shown.choice, shown.saved]);
+  const key = JSON.stringify([r.busy, r.edits, r.unchecked, r.gate, r.version, r.status, r.step, r.error, r.build_ok, r.build_log, shown.choice, shown.saved]);
   if (key !== shown.panel) { // only when something changed, so that half-typed words stay
     shown.panel = key;
     $("#panel").replaceChildren(...panel(r));

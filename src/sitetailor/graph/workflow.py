@@ -43,6 +43,28 @@ def load_pipeline(path="config/pipeline.yaml") -> dict:
     return cfg
 
 
+def ensure_restored_dist(run_dir: Path, site_dir: Path, build_fn) -> dict:
+    """Rebuild dist/ once for a restored run whose archive omitted site/dist, or return {} if current."""
+    marker = Path(run_dir) / ".needs_build"
+    if (Path(site_dir) / "dist" / "index.html").is_file():
+        marker.unlink(missing_ok=True)
+        return {}
+    if not marker.is_file():
+        return {}
+    status = marker.read_text(encoding="utf-8")
+    if status.startswith("failed"):
+        failed_log = status.split("\n", 1)[1] if "\n" in status else ""
+        return {"build_ok": False, "build_log": failed_log}
+    if status != "1":
+        return {}
+    ok, log = build_fn(Path(site_dir))
+    if ok:
+        marker.unlink(missing_ok=True)
+    else:
+        marker.write_text(f"failed\n{log[-2000:]}", encoding="utf-8", newline="\n")
+    return {"build_ok": ok, "build_log": log[-2000:]}
+
+
 def build_graph(propose_fn, out_dir, checkpointer, build_fn, customise_fn=None, refine_fn=None, translate_fn=None, looks_fn=None, draft_fn=None):
     """build_fn(site_dir) -> (ok, log). customise_fn(request, site_dir) -> (previous texts of edited files, what was done).
     refine_fn(site_dir, run_dir) -> (AuditReport, rounds log): audits + refinement loop after the first build."""
@@ -58,32 +80,55 @@ def build_graph(propose_fn, out_dir, checkpointer, build_fn, customise_fn=None, 
         return {"site_dir": str(assemble(BrandBrief(**state["brief"]), spec, out_dir / "site",
                                          translations=state.get("translations"))), "site_edits": []}
 
+    marker = out_dir / ".needs_build"
+
+    def ensure_dist(state) -> dict:
+        site_dir = state.get("site_dir")
+        if not site_dir or not state.get("build_ok"):
+            return {}
+        return ensure_restored_dist(out_dir, Path(site_dir), build_fn)
+
     def build_node(state):
         ok, log = build_fn(Path(state["site_dir"]))
+        if ok:
+            marker.unlink(missing_ok=True)
         return {"build_ok": ok, "build_log": log[-2000:]}
 
     def refine_node(state):
+        rebuilt = ensure_dist(state)
+        if rebuilt and not rebuilt["build_ok"]:
+            build_log = rebuilt.get("build_log", state.get("build_log", ""))
+            return {
+                "build_ok": False,
+                **({"build_log": build_log} if build_log else {}),
+                "audit_passed": False,
+                "audit_issues": [build_log[-1500:]] if build_log else ["build failed"],
+                "unchecked": False,
+            }
         # checked again after the owner's changes: faults only, the critic must not redesign what they asked for
         again = {"use_critic": False} if state.get("site_edits") else {}
         report, rounds = refine_fn(Path(state["site_dir"]), out_dir, **again)
         save(out_dir, report, rounds)
-        return {"build_ok": report.build.passed, "audit_passed": report.passed, "audit_issues": report.issues(),
-                "refine_rounds": rounds, "unchecked": False}
+        return rebuilt | {"build_ok": report.build.passed, "audit_passed": report.passed, "audit_issues": report.issues(),
+                          "refine_rounds": rounds, "unchecked": False}
 
     def site_gate(state):
-        d = interrupt({"gate": "site", "site_dir": state["site_dir"], "build_ok": state["build_ok"],
-                       "build_log": state["build_log"], "site_edits": state.get("site_edits", []),
+        rebuilt = ensure_dist(state)
+        build_ok = rebuilt.get("build_ok", state["build_ok"])
+        build_log = rebuilt.get("build_log", state["build_log"])
+        d = interrupt({"gate": "site", "site_dir": state["site_dir"], "build_ok": build_ok,
+                       "build_log": build_log, "site_edits": state.get("site_edits", []),
                        "audit_passed": state.get("audit_passed"), "audit_issues": state.get("audit_issues", []),
                        "refine_rounds": state.get("refine_rounds", []), "unchecked": state.get("unchecked", False),
                        "can_undo": bool(state.get("undo"))})
         if d["action"] == "edit" and d.get("request", "").strip():
-            return {"site_request": d["request"].strip(), "site_next": "customise"}
+            return rebuilt | {"site_request": d["request"].strip(), "site_next": "customise"}
         if d["action"] == "undo":
-            return {"site_request": None, "site_next": "undo"}
-        if d["action"] == "check" and (refine_fn or not state["build_ok"]):
-            return {"site_request": None, "site_next": "refine" if state["build_ok"] else "build"}
+            return rebuilt | {"site_request": None, "site_next": "undo"}
+        if d["action"] == "check" and (refine_fn or not build_ok):
+            return rebuilt | {"site_request": None, "site_next": "refine" if build_ok else "build"}
         if d["action"] == "done":
-            return {"status": "done", "site_request": None, "site_next": None}
+            return rebuilt | {"status": "done", "site_request": None, "site_next": None}
         raise ValueError(f"unknown decision: {d}")
 
     def customise_node(state):
@@ -94,6 +139,13 @@ def build_graph(propose_fn, out_dir, checkpointer, build_fn, customise_fn=None, 
             _put_back(source, site_dir / "src")
             if kept.is_dir():
                 _put_back(kept, site_dir / "dist")
+        rebuilt = ensure_dist(state)
+        if rebuilt and not rebuilt["build_ok"]:
+            return {
+                "site_edits": edits + [{"request": request, "result": "not applied: could not build existing site"}],
+                "site_request": None,
+                **rebuilt,
+            }
         before = _built(site_dir)
         if not source.is_dir():
             shutil.rmtree(kept, ignore_errors=True)

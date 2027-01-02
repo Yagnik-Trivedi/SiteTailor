@@ -39,9 +39,19 @@ def _relative(html: str, up: str) -> str:
 
 def export(state: dict, name: str, to: Path) -> Path:
     """state: a run's saved progress. Makes <to>/<name>, or <name>-2 and so on: an earlier export is never touched."""
-    dist = Path(state.get("site_dir") or "", "dist")
-    if not state.get("site_dir") or not state.get("build_ok") or not (dist / "index.html").is_file():
+    site_dir_raw = state.get("site_dir")
+    site_dir = Path(site_dir_raw) if site_dir_raw else None
+    dist = Path(site_dir, "dist") if site_dir else Path()
+    if not site_dir or not state.get("build_ok"):
         raise ValueError("there is no finished site to save yet")
+    if not (dist / "index.html").is_file():
+        from sitetailor.graph.nodes import assembler
+
+        ok, _ = assembler.build_site(site_dir)
+        if ok:
+            (site_dir.parent / ".needs_build").unlink(missing_ok=True)
+        if not ok or not (dist / "index.html").is_file():
+            raise ValueError("there is no finished site to save yet")
     folder, n = Path(to) / name, 1
     while folder.exists():
         n += 1
