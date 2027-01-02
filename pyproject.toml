@@ -10,6 +10,7 @@ dependencies = [
   "ollama",
   "pyyaml",
   "playwright",
+  "keyring>=24",  # the GitHub sign-in is kept in the operating system's password store
 ]
 
 [project.optional-dependencies]

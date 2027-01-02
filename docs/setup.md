@@ -57,5 +57,6 @@ Set these in your terminal. No `.env` file is read; [.env.example](../.env.examp
 
 - `SITETAILOR_MODEL`: one Ollama model for everything, for example `qwen3.5:4b`
 - `SITETAILOR_WORKSPACES`: where sites in progress are kept (default: `workspaces`)
+- `SITETAILOR_GITHUB_CLIENT_ID`: client ID of a GitHub App with device flow on, for the optional sign-in in the studio. The sign-in is kept in Windows Credential Manager, the macOS Keychain, or on Linux the Secret Service (such as GNOME Keyring) or KWallet; without one of these it lasts only until the studio closes. On macOS, other scripts run by the same Python can read it without asking. **Disconnect** removes it
 
 Still stuck? Open an issue with what you did, what you saw, and the output of `sitetailor doctor`.

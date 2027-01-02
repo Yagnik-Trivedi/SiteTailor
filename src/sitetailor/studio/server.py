@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from sitetailor import cli
 from sitetailor.assets.brand_importer import check_image
 from sitetailor.demo import BRIEF, CHANGES, is_demo
+from sitetailor.github import Account
 from sitetailor.graph.workflow import reopen
 from sitetailor.observability import list_runs, read_log
 from sitetailor.schemas.brand_brief import (
@@ -99,6 +100,7 @@ class Studio:
         self.config, self.lock = config, threading.RLock()
         self.graphs, self.errors, self.sites = {}, {}, {}
         self.job: tuple[str, threading.Thread] | None = None
+        self.github = Account()
 
     def _busy(self) -> str | None:
         return self.job[0] if self.job and self.job[1].is_alive() else None
@@ -362,6 +364,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (HERE / name).read_bytes(), kind, PAGE_CSP)
             if path in ("/api/home", "/api/setup"):
                 return getattr(self.studio, path[5:])()
+            if path == "/api/github":
+                return self.studio.github.status()
             if m := re.fullmatch(r"/api/runs/([\w-]+)", path):
                 return self.studio.show(m[1])
             if (m := re.fullmatch(r"/preview/([\w-]+)/(\d+(?:-[bc])?)", path)) and (f := cli.WORKSPACES / m[1] / f"preview-v{m[2]}.html").is_file():
@@ -388,6 +392,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused(400, "The answer could not be read.")
             if self.path == "/api/runs":
                 return self.studio.create(data)
+            if self.path == "/api/github/connect":
+                try:
+                    return self.studio.github.connect()
+                except ValueError as e:
+                    raise Refused(502, str(e)) from e
+            if self.path == "/api/github/disconnect":
+                return self.studio.github.disconnect()
             if m := re.fullmatch(r"/api/runs/([\w-]+)/decision", self.path):
                 return self.studio.decide(m[1], data)
             if m := re.fullmatch(r"/api/runs/([\w-]+)/export", self.path):

@@ -9,7 +9,7 @@ const STEPS = [
 ];
 const LETTERS = "ABC";
 const TITLE = document.title;
-let timer, shown = {};
+let timer, githubTimer, shown = {}, githubShown = "";
 
 // text only, never HTML: names and messages come from the model or from the owner
 function el(tag, props = {}, ...children) {
@@ -78,11 +78,54 @@ async function home() {
       ...(r.picture ? [el("img", { src: r.picture, alt: "" })] : []),
       el("a", { href: "#" + r.id }, r.name),
       el("span", { className: "hint" }, `${r.when.slice(0, 10)}, ${r.id === h.busy ? "working now" : r.status}`))));
+  github();
   const s = await api("setup").catch(() => null);
   if (!s) return;
   const box = (title, list) => list.length ? [el("div", {}, el("p", {}, el("b", {}, title)),
     el("ul", {}, ...list.map((x) => el("li", {}, `${x.name}: ${x.problem}. `, el("code", {}, x.fix)))))] : [];
   $("#setup").replaceChildren(...box("Missing on this computer:", s.demo), ...box("For a site of your own you still need this. The demo works without it:", s.own));
+}
+
+/* ---------- GitHub, optional ---------- */
+// the page is told whether someone is signed in and which code to type, never a token
+async function github(path = "github", body) {
+  clearTimeout(githubTimer);
+  $("#github-error").textContent = "";
+  document.querySelectorAll("#github button").forEach((b) => (b.disabled = true));
+  let g;
+  try { g = await api(path, body); } catch (e) {
+    $("#github-error").textContent = e.message;
+    document.querySelectorAll("#github button").forEach((b) => (b.disabled = false));
+    return;
+  }
+  $("#github").hidden = !g.available;
+  if (!g.available) return;
+  $("#github-error").textContent = g.error;
+  const key = JSON.stringify([g.connected, g.memory_only, g.code, g.removed, g.revoked]);
+  if (key !== githubShown || body) { // only when something changed, so that the keyboard focus stays
+    githubShown = key;
+    const had = $("#github").contains(document.activeElement);
+    $("#github-panel").replaceChildren(...githubPanel(g));
+    if (had || body) $("#github-panel button")?.focus({ preventScroll: true });
+    if (body) $("#live").textContent = $("#github-panel p")?.textContent ?? "";
+  }
+  document.querySelectorAll("#github button").forEach((b) => (b.disabled = false));
+  if (g.code && !location.hash.slice(1)) githubTimer = setTimeout(github, 2000);
+}
+
+function githubPanel(g) {
+  const say = (...words) => el("p", {}, ...words);
+  const to = (name, href) => el("a", { href, target: "_blank", rel: "noopener noreferrer" }, name);
+  const act = (words, path) => el("button", { type: "button", className: "quiet", onclick: () => github("github/" + path, {}) }, words);
+  const alone = g.memory_only ? [say("This computer has no password store SiteTailor can use, so a sign-in lasts only until the studio closes.")] : [];
+  if (g.code) return [say("Open ", to("GitHub's sign-in page", g.url), " and type this code there:"),
+    say(el("code", { className: "code" }, g.code)), say("Waiting for you on GitHub."), ...alone, act("Cancel", "disconnect")];
+  const gone = [];
+  if (g.removed === false) gone.push(say(`The password store did not let the sign-in be removed. Delete the entry "SiteTailor GitHub" there yourself.`));
+  if (g.revoked === false) gone.push(say("GitHub could not be asked to revoke the sign-in. Revoke it on ", to("your authorised apps page", "https://github.com/settings/apps/authorizations"), "."));
+  if (g.removed) gone.push(say("The sign-in was removed from this computer."));
+  if (g.removed !== undefined) gone.push(say("To remove the app from your account as well, uninstall it under ", to("your installed apps", "https://github.com/settings/installations"), "."));
+  return [...gone, ...(g.connected ? [say("Signed in to GitHub."), ...alone, act("Disconnect", "disconnect")] : [...alone, act("Sign in with GitHub", "connect")])];
 }
 
 const read = (file) => new Promise((ok, no) => {
