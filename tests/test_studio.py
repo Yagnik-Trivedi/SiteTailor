@@ -321,3 +321,41 @@ def test_design_approval_fits_laptop(studio):
                 assert box and box["y"] + box["height"] <= height
             page.close()
         b.close()
+
+
+def test_check_results_are_explained_in_plain_words(studio, monkeypatch):
+    run_id = call(studio, "POST", "/api/runs", {"demo": True})[1]["id"]
+    settled(studio, run_id)
+    assert call(studio, "POST", f"/api/runs/{run_id}/decision", {"action": "approve", "version": 1, "choice": 0})[0] == 200
+    assert settled(studio, run_id)["gate"] == "site"
+    issues = [
+        "seo_a11y: axe landmark-one-main (moderate, desktop): Document should have one main landmark at html in section page",
+        "seo_a11y: axe color-contrast (serious, desktop): Elements must meet minimum color contrast ratio thresholds at p in section footer",
+        "seo_a11y: broken link #nowhere",
+        "seo_a11y: axe custom-unknown-rule (minor, desktop): something new",
+    ]
+    s = studio.RequestHandlerClass.studio
+    real_show = s.show
+    monkeypatch.setattr(s, "show", lambda rid: real_show(rid) | {"audit_passed": False, "audit_issues": issues})
+    with sync_playwright() as p:
+        b = browser.launch(p)
+        page = b.new_page(viewport={"width": 1280, "height": 900}, bypass_csp=True)
+        page.goto(f"http://127.0.0.1:{studio.server_address[1]}/#{run_id}")
+        items = page.locator("#panel ul.checks > li")
+        items.first.wait_for()
+        assert items.count() == len(issues)
+        first = items.nth(0)
+        assert "main content marker" in first.inner_text() and "screen reader" in first.inner_text()
+        assert "axe landmark-one-main" not in first.inner_text()  # hidden behind Details until opened
+        summary = first.locator("details summary")
+        assert summary.inner_text() == "Details"
+        summary.focus()
+        page.keyboard.press("Enter")
+        assert first.locator("details").evaluate("d => d.open")
+        assert first.locator("details code").inner_text() == issues[0]
+        assert "hard to read" in items.nth(1).inner_text()
+        assert "dead end" in items.nth(2).inner_text()
+        assert items.nth(3).inner_text() == issues[3]  # unknown result still shows directly
+        assert scanners.axe(page) == []
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        b.close()

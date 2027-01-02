@@ -181,6 +181,32 @@ async function decide(id, answer) {
   watch(id);
 }
 
+// plain explanations for common check results: [match, what is wrong and whether visitors notice]
+const CHECK_WORDS = [
+  [/\baxe landmark-one-main\b/, "The page is missing its main content marker. Visitors will not see a difference, but screen reader users may have a harder time jumping straight to the content."],
+  [/\baxe color-contrast\b/, "Some text is hard to read against its background colour. Visitors with low vision or on bright screens will notice this."],
+  [/\baxe image-alt\b/, "A picture is missing a short text description. Sighted visitors will not notice, but screen reader users will not know what the picture shows."],
+  [/\baxe heading-order\b/, "A heading skips a level, for example jumping from a big heading to a small one. Most visitors will not notice, but screen readers rely on the order to navigate."],
+  [/\baxe region\b/, "Some content sits outside a labelled section of the page. Visitors will not see a difference, but screen reader users may find it harder to move between parts."],
+  [/\baxe link-name\b/, "A link has no clear words describing where it goes. Most visitors will not notice if there is an icon, but screen reader users will not know what the link does."],
+  [/\baxe page-has-heading-one\b/, "The page is missing a main title heading. Most visitors will not notice, but screen readers and search engines use it to tell what the page is about."],
+  [/\baxe html-has-lang\b/, "The page does not say what language it is written in. Most visitors will not notice, but screen readers may pronounce words wrongly."],
+  [/\baxe document-title\b/, "The page has no browser tab title. Visitors will notice a blank or file-name tab, and search engines use this title in results."],
+  [/\bbroken link\b/, "A link on the page leads nowhere or to a missing section. Visitors who click it will hit a dead end."],
+  [/\bfont did not load\b/, "One of the chosen fonts did not load. Visitors can still read the page, though they may notice the lettering looks different from the design."],
+  [/\bfailed request\b/, "A file the page tried to load could not be fetched. Visitors may notice a missing picture, style, or part of the page."],
+  [/\bconsole error:/, "The browser reported a script error while opening the page. Visitors may not notice, unless a button or interactive part stopped working."],
+  [/\blighthouse seo\b/, "The search-engine score is below the target. Visitors will not notice directly, but the site may be harder to find on Google."],
+  [/\blighthouse accessibility\b/, "The accessibility score is below the target. Most visitors may not notice, but those using a keyboard or screen reader may find parts of the page harder to use."],
+  [/\bnpm audit:/, "A building block used to make the site has a known security notice. Visitors will not see anything wrong, though keeping tools updated is recommended."],
+];
+
+function checkItem(issue) {
+  const plain = CHECK_WORDS.find(([re]) => re.test(issue))?.[1];
+  if (!plain) return el("li", {}, issue.slice(0, 200));
+  return el("li", {}, plain, " ", el("details", { className: "check-details" }, el("summary", {}, "Details"), el("code", {}, issue)));
+}
+
 // what became of each wish, in the pipeline's own words: "applied: ...", "not applied: ...", "reverted: ...", "undone: ..."
 function changes(r) {
   const item = (e, n) => {
@@ -230,7 +256,7 @@ function panel(r) {
       ...(open ? [act("Try again", { action: "check" })] : []), el("h3", {}, "What the build said"), el("code", {}, r.build_log)];
     return [el("h2", {}, r.status === "done" ? "Finished" : "Your site is built"),
       ...(r.unchecked ? [el("p", {}, "The checks ran before your latest changes."), ...(open ? [act("Check again", { action: "check" }, true)] : [])] : []),
-      r.unchecked ? "" : r.audit_passed ? el("p", {}, "All checks passed.") : el("div", {}, el("p", {}, "Open points from the checks:"), el("ul", {}, ...r.audit_issues.map((i) => el("li", {}, i.slice(0, 200))))),
+      r.unchecked ? "" : r.audit_passed ? el("p", {}, "All checks passed.") : el("div", {}, el("p", {}, "Open points from the checks:"), el("ul", { className: "checks" }, ...r.audit_issues.map(checkItem))),
       ...(fixed ? [el("p", {}, `${fixed} problem${fixed > 1 ? "s" : ""} found and repaired along the way.`)] : []),
       ...changes(r), ...ask,
       ...(r.build_ok ? [el("h3", {}, "Save"), el("p", {}, "A folder with the finished pages. Double-click index.html to look at them, or upload them to any web host."),
